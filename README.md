@@ -2,6 +2,12 @@
 
 Scout helps editors find missing Wikidata information and turn it into small editing tasks.
 
+## User guide
+
+For instructions on using Scout—including the country, topic, and missing-property
+filters, task cards, pagination, and the Wikidata editing workflow—see the
+[Scout User Guide](https://meta.wikimedia.org/wiki/Scout:_A_User_Guide_to_Finding_and_Completing_Wikidata_Tasks).
+
 ## Quick start
 
 ### Windows PowerShell
@@ -25,6 +31,11 @@ pip install -r requirements.txt -r requirements-dev.txt
 python -m database.init_db
 python app.py
 ```
+
+`database.init_db` creates the schema and imports the published campaign
+definitions from `data/seed_campaigns.json`. To repeat the campaign import
+later, run `python -m database.seed_campaigns`; rerunning it updates the same
+campaign IDs and task-type assignments without adding duplicates.
 
 Open <http://127.0.0.1:5000> in your browser.
 
@@ -52,6 +63,215 @@ $env:WIKIMEDIA_REDIRECT_URI="your-registered-callback-url"
 
 The OAuth callback must be registered with Wikimedia. Never commit the client secret.
 
+## Interface languages
+
+The language selector in the header lists every language that has a file in
+`translations/`. The choice is remembered in a `scout_lang` cookie. Without
+one, Scout uses the browser's preferred language, and `?uselang=fr` previews a
+language for a single page view. Unsupported languages fall back to English, and
+so do messages missing from a translation.
+
+To add a language, copy `translations/en.json` to `translations/<code>.json`.
+Set `@metadata.name` to the language's own name (for example `Hausa`) and
+`@metadata.dir` to `ltr` or `rtl`, then translate the values. `qqq.json`
+explains what each message is for.
+
+## Label languages
+
+Task cards show each Wikidata item's label in the interface language. The task
+API takes `?lang=<code>`, for example `/api/tasks/?country=Q1033&topic=writers&type=missing_birthdate&lang=yo`.
+Only codes listed in `LABEL_LANGUAGES` in `services/property_catalog.py` are
+accepted; any other value uses the server default. That default is English
+unless `SCOUT_LABEL_LANGUAGE` is set to a listed code.
+
+A label is looked up in a fixed order: the selected language, then Wikidata's
+language-neutral `mul` label, then English, then the stored label, then the
+QID. Each task reports where its label came from in `labelLanguage`. When a
+card shows another language's label, a small badge such as `EN` marks it, a
+hint that the item still needs a label in your language.
+
+## API reference
+
+Scout exposes task and campaign data under `/api/tasks`. The examples below
+use a locally running Scout instance at `http://127.0.0.1:5000`.
+
+### List tasks
+
+```text
+GET /api/tasks/?country=Q1033&topic=writers&type=missing_birthdate&limit=10
+```
+
+The trailing slash is optional. Supported query parameters are:
+
+| Parameter | Description | Default |
+| --- | --- | --- |
+| `country` | Country name or Wikidata QID. Use `all` for all countries, or `africa` for the continent. | `all` |
+| `topic` | Topic filter, or `all`. | `all` |
+| `type` | Missing-property task type, or `any`. | `any` |
+| `difficulty` | Optional difficulty: `beginner`, `intermediate`, or `general`. | No filter |
+| `lang` | Preferred task-label language when supported by Scout. | Server default |
+| `limit` | Number of results, from 1 through 20. | `20` |
+| `cursor` | Non-negative cursor for the next cached page. | No cursor |
+| `live` | `1` or `true` changes fallback cache-status handling. | `0` |
+| `meta` | Accepted as a compatibility flag; it does not currently change the response. | `0` |
+
+Successful responses are JSON objects. This is an illustrative response
+shape; task availability depends on Wikidata and the local cache:
+
+```json
+{
+  "tasks": [
+    {
+      "qid": "Q12345",
+      "label": "Example item",
+      "labelLanguage": "en",
+      "country": "Nigeria",
+      "topic": "writers",
+      "taskType": "missing_birthdate"
+    }
+  ],
+  "total": 1,
+  "limit": 10,
+  "labelLanguage": "en",
+  "cursor": null,
+  "nextCursor": null,
+  "capped": false,
+  "sampled": false,
+  "discovering": false
+}
+```
+
+`tasks` contains the matching task cards. `total` is the count known for the
+current result or cache pool; `nextCursor` is `null` when there is no next
+page. `discovering` indicates that Scout is populating or recovering the
+cache. Responses may include the `X-Scout-Cache` header with `hit`, `miss`, or
+`queued`.
+
+Invalid selections return HTTP 400 with JSON such as:
+
+```json
+{"error": "Unknown difficulty: 'expert'. Supported: beginner, general, intermediate"}
+```
+
+Unexpected task-generation failures return HTTP 500:
+
+```json
+{"error": "Failed to fetch tasks"}
+```
+
+### List campaigns
+
+```text
+GET /api/tasks/campaigns
+```
+
+Campaigns are returned as a JSON array. Optional filters are:
+
+| Parameter | Description |
+| --- | --- |
+| `status` | `draft`, `published`, `unpublished`, or `archived`. Unsupported values are ignored. |
+| `search` | Case-insensitive text matched against the campaign name and description. |
+
+For example:
+
+```text
+GET /api/tasks/campaigns?status=published&search=writers
+```
+
+An illustrative response is:
+
+```json
+[
+  {
+    "id": "example-campaign",
+    "name": "Example campaign",
+    "description": "An example campaign description.",
+    "country": "Nigeria",
+    "geographic_scope": "Nigeria",
+    "topic": "writers",
+    "status": "published",
+    "task_types": ["missing_birthdate"]
+  }
+]
+```
+
+Only published campaigns are returned by the public endpoint. If the campaign
+database is empty, Scout imports the bundled seed definitions before reading
+it. The campaign list is generated from the local database and does not query
+Wikidata.
+
+### Reproduce the examples locally
+
+Start Scout using the [Quick start](#quick-start) instructions, then run:
+
+```bash
+curl "http://127.0.0.1:5000/api/tasks/campaigns"
+curl "http://127.0.0.1:5000/api/tasks/campaigns?status=published&search=writers"
+curl "http://127.0.0.1:5000/api/tasks/?country=Q1033&topic=writers&type=missing_birthdate&limit=10"
+```
+
+The test suite uses mocked Wikidata responses and does not require live WDQS
+access:
+
+```bash
+python -m pytest
+```
+
+## Property applicability
+
+Scout uses topics, entity types, and property applicability to determine which
+missing-information tasks can be offered to contributors.
+
+### Topics and entity types
+
+A topic represents a subject area that Scout searches for, such as musicians,
+writers, politicians, actors, and footballers. An entity type describes the
+kind of Wikidata item associated with a topic. The current configuration uses
+the `person` entity type, representing a human being (`Q5`).
+
+Each topic definition specifies its supported entity types. This allows Scout
+to determine which properties are relevant to items returned for that topic.
+
+### How property applicability works
+
+Each `PropertyDef` contains `entity_types` and `topics`:
+
+- `entity_types` specifies the kinds of Wikidata items to which the property
+  applies.
+- `topics` specifies the topics for which the property is relevant.
+- `topics=None` means the property can apply across all compatible topics.
+- A property must match both the entity type and topic to be applicable.
+
+Scout uses this information to determine which properties can be selected for a
+topic and which task types can be generated.
+
+### Working example
+
+`missing_genre` in `services/property_catalog.py` is a working example. It
+uses Wikidata property `P136` (genre), applies to the `musicians` topic, and
+uses the `missing_claim` generation rule. Scout can therefore identify
+musicians whose Wikidata items do not have a genre statement.
+
+### Unsupported rules stay hidden
+
+A property can be registered in the catalog without being available to
+contributors. For example, a property using an unimplemented `future_rule`
+will not appear in task selectors or discovery results.
+
+`IMPLEMENTED_RULE_KINDS` lists the rule types with both query-generation and
+validation support. The `implemented_properties()` function filters the
+catalog to properties ready for use. Keeping unsupported rules hidden prevents
+Scout from presenting tasks it cannot correctly generate or verify, while
+allowing future properties to be registered safely.
+
+## Campaign management
+
+To manage campaign visibility, configure the comma-separated
+`CAMPAIGN_MAINTAINERS` environment variable with authorized Wikimedia
+usernames. Maintainers must sign in through Wikimedia OAuth, then use
+`/campaigns/manage` to unpublish or republish campaigns. Publication changes
+are retained in the database history.
+
 ## If tasks do not load
 
 1. Confirm the app is running from this repository directory.
@@ -64,6 +284,8 @@ The OAuth callback must be registered with Wikimedia. Never commit the client se
 - `app.py` — starts the Flask application.
 - `templates/index.html` — finder page.
 - `routes/tasks.py` — task API.
+- `data/seed_campaigns.json` — published campaign definitions.
+- `database/seed_campaigns.py` — repeatable campaign database import.
 - `services/property_catalog.py` — topics and missing-property definitions.
 - `services/sparql_builder.py` — Wikidata queries.
 - `data/tasks.db` — local SQLite database.

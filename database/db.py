@@ -16,6 +16,7 @@ def get_db_path():
 def get_connection():
     conn = sqlite3.connect(get_db_path(), timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -27,6 +28,7 @@ def ensure_schema():
 
     conn = sqlite3.connect(db_path, timeout=30)
     cursor = conn.cursor()
+    cursor.execute("PRAGMA foreign_keys = ON")
 
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS tasks (
@@ -99,6 +101,63 @@ def ensure_schema():
         qid TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         iso2 TEXT
+    )
+    """)
+
+    # ================= CAMPAIGNS =================
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS campaigns (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        country TEXT NOT NULL,
+        geographic_scope TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'published',
+        is_published INTEGER NOT NULL DEFAULT 1,
+        position INTEGER NOT NULL,
+        updated_at TEXT,
+        updated_by TEXT,
+        revision INTEGER NOT NULL DEFAULT 1
+    )
+    """)
+    campaign_columns = {
+        row[1] for row in cursor.execute("PRAGMA table_info(campaigns)")
+    }
+    if "status" not in campaign_columns:
+        logger.info("Migrating campaigns table: adding status column")
+        cursor.execute(
+            "ALTER TABLE campaigns ADD COLUMN status TEXT NOT NULL DEFAULT 'published'"
+        )
+    if "is_published" not in campaign_columns:
+        logger.info("Migrating campaigns table: adding is_published column")
+        cursor.execute(
+            "ALTER TABLE campaigns ADD COLUMN is_published INTEGER NOT NULL DEFAULT 1"
+        )
+    for column, definition in (
+        ("updated_at", "TEXT"),
+        ("updated_by", "TEXT"),
+        ("revision", "INTEGER NOT NULL DEFAULT 1"),
+    ):
+        if column not in campaign_columns:
+            logger.info("Migrating campaigns table: adding %s column", column)
+            cursor.execute(f"ALTER TABLE campaigns ADD COLUMN {column} {definition}")
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS campaign_task_types (
+        campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+        task_type TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        PRIMARY KEY (campaign_id, task_type),
+        UNIQUE (campaign_id, position)
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS campaign_publication_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        campaign_id TEXT NOT NULL REFERENCES campaigns(id),
+        action TEXT NOT NULL CHECK (action IN ('published', 'unpublished')),
+        actor_username TEXT NOT NULL,
+        changed_at TEXT NOT NULL
     )
     """)
 
